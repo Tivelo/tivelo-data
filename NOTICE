@@ -1,0 +1,12 @@
+Licensing for tivelo-data
+
+The Tivelo engine implementation is offered under the PolyForm Noncommercial
+License 1.0.0 (LICENSE) to the extent the Tivelo licensor has the right to
+license that implementation under these terms. Commercial use outside the
+permissions in LICENSE requires a separate written license from the relevant
+rights holder.
+
+Material reused from tick-stock-panel under the MIT License remains available
+under that license. See LICENSE-MIT for the original copyright and permission
+notice. Existing MIT rights in that material and in prior MIT releases continue
+to apply.
