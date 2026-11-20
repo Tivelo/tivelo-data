@@ -4,7 +4,7 @@ version = "0.1.0a1"
 description = "Independent versioned market data engine and immutable snapshot storage"
 readme = "README.md"
 requires-python = ">=3.11"
-license = "MIT AND PolyForm-Noncommercial-1.0.0"
+license = "PolyForm-Noncommercial-1.0.0 AND MIT"
 license-files = ["LICENSE", "LICENSE-MIT", "NOTICE"]
 dependencies = [
     "tivelo-contracts>=0.1.0a1,<0.2",

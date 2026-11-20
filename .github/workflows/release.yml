@@ -1,0 +1,79 @@
+name: Build and publish data engine
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        python: ['3.11', '3.12']
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Build wheel
+        run: |
+          python -m pip install 'build>=1.2,<2'
+          python -m build --wheel
+      - name: Verify license and test the installed wheel
+        shell: python
+        run: |
+          import os
+          import subprocess
+          import sys
+          import tomllib
+          from email.parser import BytesParser
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]
+          ref = os.environ["GITHUB_REF"]
+          if ref.startswith("refs/tags/") and ref != f"refs/tags/v{project['version']}":
+              raise SystemExit(f"Tag {ref} differs from package version {project['version']}")
+          wheel, = Path("dist").glob("*.whl")
+          with ZipFile(wheel) as archive:
+              metadata_path, = [path for path in archive.namelist() if path.endswith(".dist-info/METADATA")]
+              metadata = BytesParser().parsebytes(archive.read(metadata_path))
+              if metadata["Name"] != project["name"] or metadata["Version"] != project["version"]:
+                  raise SystemExit("Unexpected wheel name or version")
+              if set(metadata["License-Expression"].split(" AND ")) != {"PolyForm-Noncommercial-1.0.0", "MIT"}:
+                  raise SystemExit("Unexpected wheel license")
+              dist_info = metadata_path.removesuffix("/METADATA")
+              for name in ("LICENSE", "LICENSE-MIT", "NOTICE"):
+                  if f"{dist_info}/licenses/{name}" not in archive.namelist():
+                      raise SystemExit(f"Missing license file {name}")
+          subprocess.run(
+              [sys.executable, "-m", "pip", "install", "--only-binary=:all:", f"{wheel}[test]"],
+              check=True,
+          )
+          subprocess.run([sys.executable, "-m", "pytest", "-q"], check=True)
+      - uses: actions/upload-artifact@v6
+        if: matrix.python == '3.12'
+        with:
+          name: data-wheel
+          path: dist/*.whl
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: data-wheel
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1

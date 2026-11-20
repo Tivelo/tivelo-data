@@ -485,6 +485,139 @@ def test_columnar_batches_are_bounded_and_do_not_construct_per_bar_models(
         assert not list((engine.store.root / "staging").glob("reader-*"))
 
 
+def test_narrow_bar_query_reads_only_matching_row_groups(make_bar, make_engine, monkeypatch):
+    import tivelo_data.engine as engine_module
+    import tivelo_data.reader as reader_module
+
+    monkeypatch.setattr(engine_module, "_ROW_GROUP_ROWS", 1)
+    first = make_bar()
+    later = make_bar(instrument_id="security-3", close="10.123456789123")
+    revised = make_bar(
+        close="11.5", revision_id="r2",
+        available_at="2025-01-03T07:00:00Z", ingested_at="2025-01-03T07:01:00Z",
+    )
+    records = (
+        make_bar(
+            bar_start="2025-01-01T01:30:00Z", bar_end="2025-01-01T07:00:00Z",
+            trading_date="2025-01-01",
+        ),
+        first,
+        revised,
+        make_bar(instrument_id="security-2"),
+        later,
+        make_bar(
+            instrument_id="security-3", bar_start="2025-01-03T01:30:00Z",
+            bar_end="2025-01-03T07:00:00Z", trading_date="2025-01-03",
+            available_at="2025-01-03T07:00:00Z", ingested_at="2025-01-03T07:01:00Z",
+        ),
+        make_bar(instrument_id="security-4"),
+    )
+    engine, _, plan = make_engine(records)
+    _, version, snapshot = publish(engine, plan)
+    query_at_close = BarQuery(
+        instrument_ids=("security-3", "security-1"),
+        timeframe="1d",
+        start="2025-01-02T01:30:00Z",
+        end="2025-01-03T01:30:00Z",
+        as_of="2025-01-02T07:00:00Z",
+    )
+    query_after_revision = BarQuery.model_validate({
+        **query_at_close.model_dump(), "as_of": "2025-01-04T00:00:00Z",
+    })
+    with engine.open_reader(snapshot.snapshot_id) as reader, monkeypatch.context() as patch:
+        patch.setattr(reader_module, "_memory_limit_bytes", lambda _: 0)
+        expected = list(reader.iter_bar_batches(query_at_close, batch_size=1))
+        assert reader.bars(query_after_revision) == (revised, later)
+
+    def no_duckdb(*args, **kwargs):
+        raise AssertionError("a narrow query must fit within the row group budget")
+
+    fact = engine.store.path(version.contents.artifacts[0].path)
+    metadata = pq.ParquetFile(fact).metadata
+    selected_bytes = sum(
+        max(6 * metadata.row_group(i).total_byte_size, 1800)
+        for i in (1, 2, 4)
+    )
+    monkeypatch.setattr(reader_module, "_memory_limit_bytes", lambda _: 8 * 1024**2 + selected_bytes)
+    slices = []
+    slice_rows = reader_module.pl.LazyFrame.slice
+
+    def record_slice(frame, offset, length):
+        slices.append((offset, length))
+        return slice_rows(frame, offset, length)
+
+    monkeypatch.setattr(reader_module.pl.LazyFrame, "slice", record_slice)
+    with engine.open_reader(snapshot.snapshot_id) as reader:
+        monkeypatch.setattr(reader, "_batches", no_duckdb)
+        actual = list(reader.iter_bar_batches(query_at_close, batch_size=1))
+        assert pa.Table.from_batches(actual).equals(pa.Table.from_batches(expected), check_metadata=True)
+        assert [batch.num_rows for batch in actual] == [1, 1]
+        assert slices == [(1, 2), (4, 1)]
+        assert reader.bars(query_after_revision) == (revised, later)
+
+
+def test_missing_row_group_statistics_keep_the_duckdb_fallback(make_bar, make_engine, monkeypatch):
+    import tivelo_data.engine as engine_module
+    import tivelo_data.reader as reader_module
+
+    monkeypatch.setattr(engine_module, "_ROW_GROUP_ROWS", 1)
+    first = make_bar()
+    engine, _, plan = make_engine((first, make_bar(instrument_id="security-2")))
+    parquet_writer = pq.ParquetWriter
+
+    def writer_without_statistics(*args, **kwargs):
+        return parquet_writer(*args, **kwargs, write_statistics=False)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pq, "ParquetWriter", writer_without_statistics)
+        _, version, snapshot = publish(engine, plan)
+    fact = engine.store.path(version.contents.artifacts[0].path)
+    single_group_bytes = max(6 * pq.ParquetFile(fact).metadata.row_group(0).total_byte_size, 1800)
+    monkeypatch.setattr(reader_module, "_memory_limit_bytes", lambda _: 8 * 1024**2 + single_group_bytes)
+    with engine.open_reader(snapshot.snapshot_id) as reader:
+        def no_polars(*args, **kwargs):
+            raise AssertionError("row groups with unknown bounds must count towards the budget")
+
+        monkeypatch.setattr(reader, "_polars_bar_batches", no_polars)
+        assert reader.bars(query()) == (first,)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_duckdb_retries_memory_error_only_before_delivering_bars(
+    make_bar, make_engine, monkeypatch, partial,
+):
+    import tivelo_data.reader as reader_module
+
+    engine, _, plan = make_engine((make_bar(),))
+    _, _, snapshot = publish(engine, plan)
+    with engine.open_reader(snapshot.snapshot_id) as reader:
+        request = query()
+        expected = list(reader.iter_bar_batches(request))
+        monkeypatch.setattr(reader_module, "_memory_limit_bytes", lambda _: 0)
+        monkeypatch.setattr(reader_module.os, "cpu_count", lambda: 8)
+        attempts = []
+
+        def sql_batches(*args, threads, **kwargs):
+            attempts.append(threads)
+            if threads is None:
+                if partial:
+                    yield expected[0]
+                raise reader_module.duckdb.OutOfMemoryException("large query")
+            yield from expected
+
+        monkeypatch.setattr(reader, "_batches", sql_batches)
+        if partial:
+            batches = reader.iter_bar_batches(request)
+            assert next(batches).equals(expected[0])
+            with pytest.raises(reader_module.duckdb.OutOfMemoryException):
+                next(batches)
+            assert attempts == [None]
+        else:
+            for _ in range(2):
+                assert list(reader.iter_bar_batches(request)) == expected
+            assert attempts == [None, 1, 1]
+
+
 def test_early_bulk_reader_close_releases_query_resources(make_bar, make_engine):
     records = (make_bar(), make_bar(instrument_id="security-2"))
     engine, _, plan = make_engine(records)
@@ -503,15 +636,38 @@ def test_early_bulk_reader_close_releases_query_resources(make_bar, make_engine)
         assert not list((engine.store.root / "staging").glob("reader-*"))
 
 
-def test_reader_context_releases_paused_bulk_query_resources(make_bar, make_engine):
+@pytest.mark.parametrize("polars", [True, False])
+def test_reader_context_releases_paused_bulk_query_resources(make_bar, make_engine, monkeypatch, polars):
+    from tivelo_data import reader as reader_module
+
     engine, _, plan = make_engine((make_bar(),))
     _, _, snapshot = publish(engine, plan)
+    if not polars:
+        monkeypatch.setattr(reader_module, "_memory_limit_bytes", lambda _: 0)
     with engine.open_reader(snapshot.snapshot_id) as reader:
         batches = reader.iter_bar_batches(query(), batch_size=1)
         assert len(next(batches)) == 1
-        assert list((engine.store.root / "staging").glob("reader-*"))
+        assert len(reader._queries) == 1
+    assert not reader._queries
     assert not list((engine.store.root / "staging").glob("reader-*"))
     batches.close()
+
+
+def test_paged_sync_reclaims_temporary_facts_and_can_publish_again(make_bar, make_engine):
+    records = (make_bar(), make_bar(instrument_id="security-2"))
+    engine, _, plan = make_engine(records, page_size=1)
+    candidate = engine.sync(plan)
+    stage = engine.store.root / "staging" / candidate.candidate_id
+    assert {path.name for path in stage.iterdir()} == {"candidate.json", "final-00000.parquet"}
+
+    version = engine.publish(candidate)
+    assert {path.name for path in stage.iterdir()} == {"candidate.json"}
+    assert engine.validate(candidate) == version
+    assert engine.publish(candidate) == version
+    snapshot = engine.create_snapshot((version.version_id,))
+    with engine.open_reader(snapshot.snapshot_id) as reader:
+        request = query().model_copy(update={"instrument_ids": ("security-1", "security-2")})
+        assert reader.bars(request) == records
 
 
 def test_pinned_reader_queries_within_budget_when_spill_directory_is_full(make_bar, make_engine, monkeypatch):

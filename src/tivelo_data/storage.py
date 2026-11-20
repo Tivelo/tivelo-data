@@ -13,9 +13,10 @@ import shutil
 import sqlite3
 import uuid
 from collections.abc import Iterator
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, suppress
 from pathlib import Path
 
+import pyarrow.parquet as pq
 from pydantic import Field, TypeAdapter, ValidationError
 from tivelo_contracts.base import Contract, Digest, RelativePath, canonical_bytes
 from tivelo_contracts.data import (
@@ -27,6 +28,7 @@ from tivelo_contracts.data import (
 from tivelo_contracts.errors import ErrorCode, TiveloError
 
 from .publications import initialize_journal
+from .records import arrow_schema
 
 STORE_FORMAT = "tivelo-data-store-v1"
 WRITER_VERSION = "0.1.0a1"
@@ -210,25 +212,67 @@ class SnapshotStore:
             )
         return stored
 
-    def candidate_file(self, candidate: Candidate, index: int) -> Path:
+    def _staged_candidate_file(self, candidate: Candidate, index: int) -> Path:
         return self.path(f"staging/{candidate.candidate_id}/final-{index:05d}.parquet")
 
-    def validate_candidate_files(self, candidate: Candidate) -> None:
-        self.candidate(candidate)
-        for index, artifact in enumerate(candidate.version.contents.artifacts):
-            file = self.candidate_file(candidate, index)
-            if (
-                not file.is_file()
-                or file.stat().st_size != artifact.size_bytes
-                or file_digest(file) != artifact.sha256
-            ):
-                raise TiveloError(
-                    ErrorCode.SNAPSHOT_CORRUPT, "Staged fact content failed verification"
-                )
+    def candidate_file(self, candidate: Candidate, index: int) -> Path:
+        staged = self._staged_candidate_file(candidate, index)
+        if staged.is_file():
+            return staged
+        try:
+            published = self.dataset_version(candidate.version.version_id)
+        except TiveloError as exc:
+            if exc.code == ErrorCode.SNAPSHOT_NOT_FOUND:
+                return staged
+            raise
+        if published != candidate.version:
+            raise TiveloError(ErrorCode.SNAPSHOT_CORRUPT, "Published version differs from candidate")
+        return self.path(published.contents.artifacts[index].path)
+
+    @contextmanager
+    def _candidate_input(self, candidate: Candidate, index: int):
+        staged = self._staged_candidate_file(candidate, index)
+        if staged.is_file():
+            try:
+                stream = staged.open("rb")
+            except FileNotFoundError:
+                # A concurrent publisher can remove the stage only after commit.
+                pass
+            else:
+                with stream:
+                    yield stream
+                return
+        published = self.candidate_file(candidate, index)
+        if not published.is_file():
+            raise TiveloError(ErrorCode.SNAPSHOT_CORRUPT, "Candidate fact is unavailable")
+        with published.open("rb") as stream:
+            yield stream
+
+    def validate_candidate_files(self, candidate: Candidate) -> DatasetVersion:
+        version = self.candidate(candidate).version
+        schema = arrow_schema(version.contents.record_type)
+        for index, artifact in enumerate(version.contents.artifacts):
+            with self._candidate_input(candidate, index) as stream:
+                if (
+                    os.fstat(stream.fileno()).st_size != artifact.size_bytes
+                    or hashlib.file_digest(stream, "sha256").hexdigest() != artifact.sha256
+                ):
+                    raise TiveloError(
+                        ErrorCode.SNAPSHOT_CORRUPT, "Staged fact content failed verification"
+                    )
+                stream.seek(0)
+                parquet = pq.ParquetFile(stream)
+                if parquet.metadata.num_rows != artifact.row_count or not parquet.schema_arrow.equals(
+                    schema, check_metadata=True
+                ):
+                    raise TiveloError(
+                        ErrorCode.SNAPSHOT_CORRUPT,
+                        "Physical schema or row count differs from the manifest",
+                    )
+        return version
 
     def publish(self, candidate: Candidate) -> DatasetVersion:
-        self.validate_candidate_files(candidate)
-        version = candidate.version
+        version = self.validate_candidate_files(candidate)
         relative = f"dataset_versions/{version.version_id}/manifest.json"
         # Content-addressed files are invisible until the index commit. Copy and
         # hash outside the index lock so readers can pin existing snapshots.
@@ -241,13 +285,13 @@ class SnapshotStore:
                         ErrorCode.SNAPSHOT_CORRUPT, "Existing immutable facts are corrupt"
                     )
             else:
-                # Keep the staged file so failed publication can be retried.
+                # Keep the staged file until commit so failed publication can be retried.
                 temporary = destination.with_name(
                     destination.name + "." + uuid.uuid4().hex + ".tmp"
                 )
                 try:
                     with (
-                        self.candidate_file(candidate, index).open("rb") as source,
+                        self._candidate_input(candidate, index) as source,
                         temporary.open("xb") as output,
                     ):
                         shutil.copyfileobj(source, output)
@@ -270,6 +314,10 @@ class SnapshotStore:
                 "INSERT OR IGNORE INTO versions VALUES (?, ?, ?)",
                 (version.version_id, version.contents.dataset_id, relative),
             )
+        for index in range(len(version.contents.artifacts)):
+            # Committed candidates can be retried against their immutable facts.
+            with suppress(OSError):
+                self._staged_candidate_file(candidate, index).unlink(missing_ok=True)
         return version
 
     def _load_version(self, connection: sqlite3.Connection, version_id: str) -> DatasetVersion:

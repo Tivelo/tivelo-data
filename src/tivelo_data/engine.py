@@ -7,8 +7,8 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import duckdb
+import pyarrow as pa
 import pyarrow.parquet as pq
-from pydantic import ValidationError
 from tivelo_contracts.base import canonical_bytes, fingerprint
 from tivelo_contracts.data import Artifact, Coverage, DatasetContents, DatasetScope, DatasetVersion
 from tivelo_contracts.errors import ErrorCode, TiveloError
@@ -25,6 +25,9 @@ from .providers import (
 from .publications import PublicationCursor, PublicationPage, read_publications
 from .records import BUSINESS_KEYS, REVISION_KEYS, arrow_schema, model_for, record_table
 from .storage import Candidate, SnapshotStore, file_digest
+
+_ROW_GROUP_ROWS = 65536
+_STAGE_BUFFER_BYTES = 16 * 1024 * 1024
 
 
 class DataEngine:
@@ -91,11 +94,14 @@ class DataEngine:
                 ErrorCode.UNSUPPORTED_CAPABILITY, "No data source resolver configured"
             )
         source = self.resolver.resolve(plan.request)
-        with self._sync_stage(plan, source) as (provider, operation, stage):
+        with self._sync_stage(plan, source) as (provider, operation, stage), ExitStack() as writing:
             provider.check_ready(context)
             cursor = None
             seen = set()
-            chunks = []
+            staged = stage / "incoming.parquet"
+            writer = None
+            buffered = []
+            buffered_rows = buffered_bytes = 0
             rows = 0
             sources = set()
             instruments = set(plan.request.instrument_ids)
@@ -167,15 +173,23 @@ class DataEngine:
                                 "Reconstructed book and trade events may only be known at ingestion",
                             )
                 if page.records:
-                    chunk = stage / f"chunk-{len(chunks):05d}.parquet"
                     try:
                         table = record_table(plan.request.record_type, page.records)
                     except (ValueError, TypeError) as exc:
                         raise TiveloError(
                             ErrorCode.CONTRACT_INVALID, "Source returned invalid fact fields"
                         ) from exc
-                    pq.write_table(table, chunk, compression="zstd", use_dictionary=False)
-                    chunks.append(chunk)
+                    if writer is None:
+                        writer = writing.enter_context(pq.ParquetWriter(
+                            staged, table.schema, compression="zstd", use_dictionary=False
+                        ))
+                    buffered.append(table)
+                    buffered_rows += table.num_rows
+                    buffered_bytes += table.nbytes
+                    if buffered_rows >= _ROW_GROUP_ROWS or buffered_bytes >= _STAGE_BUFFER_BYTES:
+                        writer.write_table(pa.concat_tables(buffered), row_group_size=_ROW_GROUP_ROWS)
+                        buffered.clear()
+                        buffered_rows = buffered_bytes = 0
                     rows += len(page.records)
                     context.progress(rows, "staging")
                 if page.next_cursor is None:
@@ -207,10 +221,15 @@ class DataEngine:
                 )
             context.check_cancelled()
             artifacts = ()
-            if chunks:
+            if writer is not None:
+                if buffered:
+                    writer.write_table(pa.concat_tables(buffered), row_group_size=_ROW_GROUP_ROWS)
+                    buffered.clear()
+                writing.close()
                 final = stage / "final-00000.parquet"
-                self._finalize(plan.request.record_type, chunks, final, context)
+                self._finalize(plan.request.record_type, [staged], final, context)
                 digest = file_digest(final)
+                staged.unlink()
                 artifacts = (
                     Artifact(
                         path=f"datasets/{digest[:2]}/{digest}.parquet",
@@ -278,37 +297,21 @@ class DataEngine:
             order = ", ".join(f'"{key}"' for key in REVISION_KEYS[record_type])
             batches = connection.execute(
                 f"SELECT * FROM read_parquet(?) ORDER BY {order}", [paths]
-            ).to_arrow_reader(65536)
+            ).to_arrow_reader(_ROW_GROUP_ROWS)
             schema = arrow_schema(record_type)
             with pq.ParquetWriter(
                 final, schema, compression="zstd", use_dictionary=False, version="2.6"
             ) as writer:
                 for batch in batches:
                     context.check_cancelled()
-                    writer.write_batch(batch.cast(schema), row_group_size=65536)
+                    writer.write_batch(batch.cast(schema), row_group_size=_ROW_GROUP_ROWS)
         finally:
             connection.close()
 
     def validate(self, candidate: Candidate) -> DatasetVersion:
-        self.store.validate_candidate_files(candidate)
-        for index, artifact in enumerate(candidate.version.contents.artifacts):
-            file = self.store.candidate_file(candidate, index)
-            parquet = pq.ParquetFile(file)
-            if parquet.metadata.num_rows != artifact.row_count or not parquet.schema_arrow.equals(
-                arrow_schema(candidate.version.contents.record_type), check_metadata=True
-            ):
-                raise TiveloError(
-                    ErrorCode.SNAPSHOT_CORRUPT,
-                    "Physical schema or row count differs from the manifest",
-                )
-        # Round-trip the manifest to validate all scalar and cross-field constraints.
-        try:
-            return DatasetVersion.model_validate_json(canonical_bytes(candidate.version))
-        except ValidationError as exc:
-            raise TiveloError(ErrorCode.CONTRACT_INVALID, "Invalid dataset manifest") from exc
+        return self.store.validate_candidate_files(candidate)
 
     def publish(self, candidate: Candidate) -> DatasetVersion:
-        self.validate(candidate)
         return self.store.publish(candidate)
 
     def publications(
